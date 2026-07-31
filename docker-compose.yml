@@ -1,0 +1,21 @@
+version: '3.8'
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: support-tracker-app
+    ports:
+      - "4000:4000"
+    environment:
+      - PORT=4000
+      - NODE_ENV=production
+      - DB_PATH=/app/server/data/tracker.db
+    volumes:
+      - tracker-data:/app/server/data
+    restart: unless-stopped
+
+volumes:
+  tracker-data:
+    driver: local
