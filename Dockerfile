@@ -8,14 +8,15 @@ RUN npm install
 COPY client/ ./
 RUN npm run build
 
-FROM node:20-alpine AS server-builder
+FROM node:20-slim AS server-builder
 WORKDIR /app
-RUN apk add --no-cache python3 make g++ gcc
-
-# Install server dependencies
 COPY server/package*.json ./server/
 WORKDIR /app/server
-RUN npm install --production=false
+
+RUN apt-get update && apt-get install -y python3 make g++ \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN npm ci --omit=dev --build-from-source
 
 # Copy server code
 COPY server/ ./
