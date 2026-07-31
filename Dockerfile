@@ -22,9 +22,6 @@ COPY server/ ./
 # Copy client production dist
 COPY --from=client-builder /app/client/dist ../client/dist
 
-# Seed database on build if needed
-RUN npm run seed
-
 EXPOSE 4000
 
 ENV PORT=4000
