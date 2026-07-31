@@ -8,7 +8,7 @@ RUN npm install
 COPY client/ ./
 RUN npm run build
 
-FROM node:20-slim AS server-builder
+FROM node:20-bookworm AS server-builder
 WORKDIR /app
 COPY server/package*.json ./server/
 WORKDIR /app/server
