@@ -1,16 +1,157 @@
-const Database = require('better-sqlite3');
+require('dotenv').config();
 const fs = require('fs');
 const path = require('path');
-require('dotenv').config();
+const { execFileSync } = require('child_process');
 
-const dbPath = process.env.DB_PATH || './data/tracker.db';
-const dbDir = path.dirname(dbPath);
-if (!fs.existsSync(dbDir)) fs.mkdirSync(dbDir, { recursive: true });
+const dbUrl = process.env.DB_URL;
+const dbAuthToken = process.env.DB_AUTH_TOKEN;
 
-const db = new Database(dbPath);
-db.pragma('journal_mode = WAL');
-db.pragma('foreign_keys = ON');
+let db;
 
+if (dbUrl && (dbUrl.startsWith('libsql://') || dbUrl.startsWith('http'))) {
+  // Convert libsql:// host to https:// host
+  const httpHost = dbUrl.replace(/^libsql:\/\//, 'https://').replace(/\/$/, '');
+  const pipelineUrl = `${httpHost}/v2/pipeline`;
+
+  function parseTursoValue(item) {
+    if (!item || item.type === 'null') return null;
+    if (item.type === 'integer' || item.type === 'float' || item.type === 'numeric') return Number(item.value);
+    return item.value;
+  }
+
+  function formatTursoArg(arg) {
+    if (arg === null || arg === undefined) return { type: 'null' };
+    if (typeof arg === 'number') {
+      return Number.isInteger(arg)
+        ? { type: 'integer', value: String(arg) }
+        : { type: 'float', value: Number(arg) };
+    }
+    return { type: 'text', value: String(arg) };
+  }
+
+  function executeTurso(sql, params = []) {
+    const payload = JSON.stringify({
+      requests: [
+        {
+          type: 'execute',
+          stmt: {
+            sql,
+            args: params.map(formatTursoArg),
+          },
+        },
+        { type: 'close' },
+      ],
+    });
+
+    const out = execFileSync(
+      'curl',
+      [
+        '-s',
+        '-X',
+        'POST',
+        pipelineUrl,
+        '-H',
+        `Authorization: Bearer ${dbAuthToken}`,
+        '-H',
+        'Content-Type: application/json',
+        '-d',
+        payload,
+      ],
+      { encoding: 'utf8' }
+    );
+
+    const json = JSON.parse(out);
+    const execRes = json?.results?.[0]?.response?.result;
+
+    if (!execRes) {
+      const err = json?.results?.[0]?.error || json?.error;
+      throw new Error(`Turso Error: ${JSON.stringify(err || json)}`);
+    }
+
+    const cols = (execRes.cols || []).map((c) => c.name);
+    const rows = (execRes.rows || []).map((row) => {
+      const obj = {};
+      cols.forEach((colName, idx) => {
+        obj[colName] = parseTursoValue(row[idx]);
+      });
+      return obj;
+    });
+
+    const lastInsertRowid = execRes.last_insert_rowid ? Number(execRes.last_insert_rowid) : 0;
+    const rowsAffected = execRes.affected_row_count ? Number(execRes.affected_row_count) : 0;
+
+    return { rows, lastInsertRowid, rowsAffected };
+  }
+
+  function executeTursoMultiple(sql) {
+    const stmts = sql
+      .split(';')
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+
+    const requests = stmts.map((s) => ({
+      type: 'execute',
+      stmt: { sql: s },
+    }));
+    requests.push({ type: 'close' });
+
+    const payload = JSON.stringify({ requests });
+
+    const out = execFileSync(
+      'curl',
+      [
+        '-s',
+        '-X',
+        'POST',
+        pipelineUrl,
+        '-H',
+        `Authorization: Bearer ${dbAuthToken}`,
+        '-H',
+        'Content-Type: application/json',
+        '-d',
+        payload,
+      ],
+      { encoding: 'utf8' }
+    );
+
+    const json = JSON.parse(out);
+    return json;
+  }
+
+  db = {
+    exec(sql) {
+      executeTursoMultiple(sql);
+    },
+    prepare(sql) {
+      return {
+        all(...params) {
+          const res = executeTurso(sql, params);
+          return res.rows;
+        },
+        get(...params) {
+          const res = executeTurso(sql, params);
+          return res.rows[0];
+        },
+        run(...params) {
+          const res = executeTurso(sql, params);
+          return { lastInsertRowid: res.lastInsertRowid, changes: res.rowsAffected };
+        },
+      };
+    },
+  };
+} else {
+  // Local SQLite File Connection (better-sqlite3)
+  const Database = require('better-sqlite3');
+  const dbPath = process.env.DB_PATH || './data/tracker.db';
+  const dbDir = path.dirname(dbPath);
+  if (!fs.existsSync(dbDir)) fs.mkdirSync(dbDir, { recursive: true });
+
+  db = new Database(dbPath);
+  db.pragma('journal_mode = WAL');
+  db.pragma('foreign_keys = ON');
+}
+
+// Ensure schema exists
 db.exec(`
 CREATE TABLE IF NOT EXISTS clients (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -54,10 +195,6 @@ CREATE TABLE IF NOT EXISTS activity_log (
   user_name TEXT NOT NULL,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
-
-CREATE INDEX IF NOT EXISTS idx_contracts_client ON contracts(client_id);
-CREATE INDEX IF NOT EXISTS idx_contracts_status ON contracts(status);
-CREATE INDEX IF NOT EXISTS idx_tracker_contract ON tracker(contract_id);
 `);
 
 module.exports = db;

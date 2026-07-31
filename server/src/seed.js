@@ -2,7 +2,6 @@ const db = require('./db');
 
 const SEED_USER = 'Import';
 
-// Green colored in Excel = Signed
 const SIGNED_CLIENTS = [
   'McCalla',
   'Resia',
@@ -15,13 +14,10 @@ const SIGNED_CLIENTS = [
   'Gulf of America',
 ];
 
-// Blue colored in Excel = Sent Estimates
 const ESTIMATE_CLIENTS = [
   'McNeel',
   'Crazy Creek',
 ];
-
-// White colored in Excel = Not Signed (Prospect): Beloved, GSI Diversified, Alsico
 
 const contracts = [
   // client_name, sku, offshore_hours, offshore_rate, local_hours, local_rate, start_date, end_date, budgeted_hours (tracker)
@@ -42,7 +38,7 @@ const contracts = [
   ['Alsico', 'BC', 0, 0, 0, 0, null, null, 0],
 ];
 
-// Clear existing tables and re-seed clean
+// Kill previous tracker/contract/client records cleanly
 db.exec(`
   DELETE FROM activity_log;
   DELETE FROM tracker;
@@ -50,43 +46,60 @@ db.exec(`
   DELETE FROM clients;
 `);
 
-function findOrCreateClient(name) {
-  const cleanName = name.trim();
-  const existing = db.prepare('SELECT * FROM clients WHERE name = ?').get(cleanName);
-  if (existing) return existing;
-  const result = db.prepare('INSERT INTO clients (name) VALUES (?)').run(cleanName);
-  return db.prepare('SELECT * FROM clients WHERE id = ?').get(result.lastInsertRowid);
+function escapeSql(str) {
+  if (str === null || str === undefined) return 'NULL';
+  if (typeof str === 'number') return String(str);
+  return `'${String(str).replace(/'/g, "''")}'`;
 }
 
-let inserted = 0;
+// Build batch SQL statements to execute in 1 HTTP roundtrip
+const sqlStatements = [];
+const clientMap = {};
+let clientIdCounter = 1;
+let contractIdCounter = 1;
+
 for (const row of contracts) {
   const [name, sku, offHours, offRate, locHours, locRate, start, end, budgeted] = row;
-  const client = findOrCreateClient(name);
+  const cleanName = name.trim();
 
-  let status = 'Prospect'; // White (Not Signed)
-  if (SIGNED_CLIENTS.includes(client.name)) {
-    status = 'Signed'; // Green
-  } else if (ESTIMATE_CLIENTS.includes(client.name)) {
-    status = 'Sent Estimates'; // Blue
+  if (!clientMap[cleanName]) {
+    clientMap[cleanName] = clientIdCounter++;
+    sqlStatements.push(
+      `INSERT INTO clients (id, name) VALUES (${clientMap[cleanName]}, ${escapeSql(cleanName)})`
+    );
   }
 
-  const result = db
-    .prepare(
-      `INSERT INTO contracts
-        (client_id, sku, status, offshore_hours, offshore_rate, local_hours, local_rate, start_date, end_date, invoiced_status, updated_by)
-       VALUES (?,?,?,?,?,?,?,?,?, 'Not Invoiced', ?)`
-    )
-    .run(client.id, sku, status, offHours, offRate, locHours, locRate, start, end, SEED_USER);
+  const clientId = clientMap[cleanName];
+  let status = 'Prospect';
+  if (SIGNED_CLIENTS.includes(cleanName)) {
+    status = 'Signed';
+  } else if (ESTIMATE_CLIENTS.includes(cleanName)) {
+    status = 'Sent Estimates';
+  }
 
-  db.prepare(
-    `INSERT INTO tracker (contract_id, budgeted_hours, actual_hours, updated_by) VALUES (?,?,0,?)`
-  ).run(result.lastInsertRowid, budgeted, SEED_USER);
+  const contractId = contractIdCounter++;
 
-  db.prepare(
-    `INSERT INTO activity_log (entity_type, entity_id, action, summary, user_name) VALUES (?,?,?,?,?)`
-  ).run('contract', result.lastInsertRowid, 'create', `Imported ${name} (${sku}) as ${status}`, SEED_USER);
+  sqlStatements.push(
+    `INSERT INTO contracts (id, client_id, sku, status, offshore_hours, offshore_rate, local_hours, local_rate, start_date, end_date, invoiced_status, updated_by) VALUES (${contractId}, ${clientId}, ${escapeSql(
+      sku
+    )}, ${escapeSql(status)}, ${offHours}, ${offRate}, ${locHours}, ${locRate}, ${escapeSql(start)}, ${escapeSql(
+      end
+    )}, 'Not Invoiced', ${escapeSql(SEED_USER)})`
+  );
 
-  inserted++;
+  sqlStatements.push(
+    `INSERT INTO tracker (contract_id, budgeted_hours, actual_hours, updated_by) VALUES (${contractId}, ${budgeted}, 0, ${escapeSql(
+      SEED_USER
+    )})`
+  );
+
+  sqlStatements.push(
+    `INSERT INTO activity_log (entity_type, entity_id, action, summary, user_name) VALUES ('contract', ${contractId}, 'create', ${escapeSql(
+      `Imported ${cleanName} (${sku}) as ${status}`
+    )}, ${escapeSql(SEED_USER)})`
+  );
 }
 
-console.log(`Clean seed complete. Inserted ${inserted} contract(s) matching Excel Green (Signed), Blue (Sent Estimates), and White (Not Signed).`);
+db.exec(sqlStatements.join(';\n'));
+
+console.log(`Seed complete. Inserted ${contracts.length} contract(s).`);
